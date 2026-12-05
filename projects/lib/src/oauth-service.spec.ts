@@ -7,7 +7,7 @@ import { TestBed } from '@angular/core/testing';
 
 import { OAuthService } from './oauth-service';
 import { provideOAuthClient } from './provider';
-import { MemoryStorage, OAuthLogger, OAuthStorage } from './types';
+import { MemoryStorage, OAuthLogger, OAuthStorage, ParsedIdToken } from './types';
 
 const silentLogger: OAuthLogger = {
   debug: () => undefined,
@@ -70,5 +70,199 @@ describe('OAuthService', () => {
     }
 
     await expectAsync(revokePromise).toBeResolved();
+  });
+
+  describe('refreshToken and logout', () => {
+    beforeEach(() => {
+      service.configure({
+        clientId: 'test-client',
+        tokenEndpoint: 'https://auth.example.com/oauth/token',
+        responseType: 'code',
+      });
+    });
+
+    it('keeps a successful refresh working when no logout occurs', async () => {
+      const events: string[] = [];
+      const subscription = service.events.subscribe((event) =>
+        events.push(event.type)
+      );
+      const pending = service.refreshToken();
+
+      httpMock.expectOne('https://auth.example.com/oauth/token').flush({
+        access_token: 'updated-access',
+        refresh_token: 'updated-refresh',
+        expires_in: 3600,
+      });
+
+      await expectAsync(pending).toBeResolved();
+      expect(storage.getItem('access_token')).toBe('updated-access');
+      expect(storage.getItem('refresh_token')).toBe('updated-refresh');
+      expect(events).toContain('token_received');
+      expect(events).toContain('token_refreshed');
+      subscription.unsubscribe();
+    });
+
+    it('cancels a pending refresh and rejects its Promise on logout', async () => {
+      const pending = service.refreshToken();
+      const request = httpMock.expectOne('https://auth.example.com/oauth/token');
+
+      service.logOut(true);
+
+      await expectAsync(pending).toBeRejectedWithError(
+        'Token refresh canceled after logout'
+      );
+      expect(request.cancelled).toBeTrue();
+      expect(storage.getItem('access_token')).toBeNull();
+      expect(storage.getItem('refresh_token')).toBeNull();
+    });
+
+    it('cancels all independently started refreshes on logout', async () => {
+      const events: string[] = [];
+      const subscription = service.events.subscribe((event) =>
+        events.push(event.type)
+      );
+      const first = service.refreshToken();
+      const second = service.refreshToken();
+      const requests = httpMock.match('https://auth.example.com/oauth/token');
+      expect(requests.length).toBe(2);
+
+      service.logOut(true);
+
+      await expectAsync(first).toBeRejectedWithError(
+        'Token refresh canceled after logout'
+      );
+      await expectAsync(second).toBeRejectedWithError(
+        'Token refresh canceled after logout'
+      );
+      expect(requests.every((request) => request.cancelled)).toBeTrue();
+      expect(events).not.toContain('token_received');
+      expect(events).not.toContain('token_refreshed');
+      subscription.unsubscribe();
+    });
+
+    it('allows a new session to refresh after an old session logs out', async () => {
+      const oldRefresh = service.refreshToken();
+      const oldRequest = httpMock.expectOne(
+        'https://auth.example.com/oauth/token'
+      );
+
+      service.logOut(true);
+      storage.setItem('refresh_token', 'new-session-refresh');
+
+      const newRefresh = service.refreshToken();
+      const newRequest = httpMock.expectOne(
+        'https://auth.example.com/oauth/token'
+      );
+      expect(
+        (newRequest.request.body as HttpParams).get('refresh_token')
+      ).toBe('new-session-refresh');
+      newRequest.flush({
+        access_token: 'new-session-access',
+        refresh_token: 'new-session-rotated-refresh',
+        expires_in: 3600,
+      });
+
+      await expectAsync(oldRefresh).toBeRejectedWithError(
+        'Token refresh canceled after logout'
+      );
+      await expectAsync(newRefresh).toBeResolved();
+      expect(oldRequest.cancelled).toBeTrue();
+      expect(storage.getItem('access_token')).toBe('new-session-access');
+      expect(storage.getItem('refresh_token')).toBe(
+        'new-session-rotated-refresh'
+      );
+    });
+
+    it('does not terminate a new session when an old session check refresh is canceled', async () => {
+      const events: string[] = [];
+      const subscription = service.events.subscribe((event) =>
+        events.push(event.type)
+      );
+
+      try {
+        service['handleSessionChange']();
+        const oldRequest = httpMock.expectOne(
+          'https://auth.example.com/oauth/token'
+        );
+
+        service.logOut(true);
+        storage.setItem('refresh_token', 'new-session-refresh');
+
+        const newRefresh = service.refreshToken();
+        httpMock.expectOne('https://auth.example.com/oauth/token').flush({
+          access_token: 'new-session-access',
+          refresh_token: 'new-session-rotated-refresh',
+          expires_in: 3600,
+        });
+
+        await newRefresh;
+        // The rejected session check refresh reaches its chained catch.
+        await Promise.resolve();
+
+        expect(oldRequest.cancelled).toBeTrue();
+        expect(events).not.toContain('session_terminated');
+        expect(events.filter((event) => event === 'logout').length).toBe(1);
+        expect(storage.getItem('access_token')).toBe('new-session-access');
+        expect(storage.getItem('refresh_token')).toBe(
+          'new-session-rotated-refresh'
+        );
+      } finally {
+        subscription.unsubscribe();
+      }
+    });
+
+    it('still terminates the current session when its refresh fails', async () => {
+      const events: string[] = [];
+      const subscription = service.events.subscribe((event) =>
+        events.push(event.type)
+      );
+
+      try {
+        service['handleSessionChange']();
+        httpMock.expectOne('https://auth.example.com/oauth/token').flush(
+          { error: 'invalid_grant' },
+          { status: 400, statusText: 'Bad Request' }
+        );
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(events).toContain('token_refresh_error');
+        expect(events).toContain('session_terminated');
+        expect(events).toContain('logout');
+        expect(storage.getItem('access_token')).toBeNull();
+        expect(storage.getItem('refresh_token')).toBeNull();
+      } finally {
+        subscription.unsubscribe();
+      }
+    });
+
+    it('does not save an ID token processed after logout', async () => {
+      service.oidc = true;
+      let resolveIdToken!: (token: ParsedIdToken) => void;
+      spyOn(service, 'processIdToken').and.returnValue(
+        new Promise<ParsedIdToken>((resolve) => {
+          resolveIdToken = resolve;
+        })
+      );
+
+      const pending = service.refreshToken();
+      httpMock.expectOne('https://auth.example.com/oauth/token').flush({
+        access_token: 'stale-access',
+        refresh_token: 'stale-refresh',
+        id_token: 'stale-id',
+        expires_in: 3600,
+      });
+
+      service.logOut(true);
+      resolveIdToken({} as ParsedIdToken);
+
+      await expectAsync(pending).toBeRejectedWithError(
+        'Token refresh canceled after logout'
+      );
+      expect(storage.getItem('access_token')).toBeNull();
+      expect(storage.getItem('refresh_token')).toBeNull();
+      expect(storage.getItem('id_token')).toBeNull();
+    });
   });
 });
